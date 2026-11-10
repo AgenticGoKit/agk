@@ -24,18 +24,25 @@ type CachedTemplate struct {
 
 // CacheManager handles local storage of templates.
 type CacheManager struct {
-	BaseDir string // Root cache directory (e.g., ~/.agk/templates)
+	BaseDir string // Root cache directory (e.g., ~/.agk/templates-v2)
 }
 
+// DefaultCacheDirName is the cache directory under ~/.agk. It is versioned:
+// agk v0.2.0-v0.2.2 copied local templates into the cache with symlinks
+// dereferenced into regular files, so an old cache can hold copies of files
+// from outside the template (GHSA-q9vx-7r85-wr99). Using a new directory makes
+// sure those caches are never reused; ~/.agk/templates can be deleted.
+const DefaultCacheDirName = "templates-v2"
+
 // NewCacheManager creates a new cache manager.
-// If baseDir is empty, it defaults to ~/.agk/templates.
+// If baseDir is empty, it defaults to ~/.agk/<DefaultCacheDirName>.
 func NewCacheManager(baseDir string) (*CacheManager, error) {
 	if baseDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get user home directory: %w", err)
 		}
-		baseDir = filepath.Join(home, ".agk", "templates")
+		baseDir = filepath.Join(home, ".agk", DefaultCacheDirName)
 	}
 
 	if err := os.MkdirAll(baseDir, 0750); err != nil {
@@ -57,7 +64,7 @@ func (c *CacheManager) GetPath(source, version string) string {
 	source = strings.TrimPrefix(source, "/")
 	source = strings.TrimPrefix(source, "\\")
 
-	// Example: ~/.agk/templates/github.com/user/repo/v1.0.0
+	// Example: ~/.agk/templates-v2/github.com/user/repo/v1.0.0
 	return filepath.Join(c.BaseDir, source, version)
 }
 
@@ -131,7 +138,7 @@ func (c *CacheManager) Remove(source, version string) error {
 	path := c.GetPath(source, version)
 
 	if version == "" {
-		// Remove all versions: ~/.agk/templates/github.com/user/repo
+		// Remove all versions: ~/.agk/templates-v2/github.com/user/repo
 		// Note: GetPath appends /latest if version is empty, so we need to grab Dir of that
 		path = filepath.Dir(path)
 	}

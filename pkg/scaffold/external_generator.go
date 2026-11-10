@@ -2,7 +2,10 @@ package scaffold
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,14 +34,58 @@ func (g *ExternalGenerator) GetMetadata() TemplateMetadata {
 	}
 }
 
+// External templates come from arbitrary git repositories, so they are treated
+// as untrusted input:
+//   - Only regular files and directories are copied. A symlink (or any other
+//     special file) makes generation fail, because following it would copy
+//     whatever it points at — e.g. ~/.ssh/id_ed25519 via a relative link —
+//     into the new project.
+//   - All reads go through an os.Root scoped to the template directory and all
+//     writes through an os.Root scoped to the project directory, so neither can
+//     escape its tree even if the cache changes while we walk it.
+//   - Rendering uses templateFuncs, which has no access to the environment or
+//     the network.
+//   - Output modes are fixed (as for built-in templates) rather than copied
+//     from the source.
+const (
+	externalDirMode  os.FileMode = 0750
+	externalFileMode os.FileMode = 0600
+	externalExecMode os.FileMode = 0700
+)
+
+// blockedTemplateFuncs are Sprig functions removed from external templates:
+// env/expandenv expose secrets such as API keys, and getHostByName performs a
+// DNS lookup that can carry data off the machine.
+var blockedTemplateFuncs = []string{"env", "expandenv", "getHostByName"}
+
+func templateFuncs() template.FuncMap {
+	funcs := sprig.TxtFuncMap()
+	for _, name := range blockedTemplateFuncs {
+		delete(funcs, name)
+	}
+	return funcs
+}
+
 func (g *ExternalGenerator) Generate(ctx context.Context, opts GenerateOptions) error {
 	// Create project directory
-	if err := os.MkdirAll(opts.ProjectPath, 0750); err != nil {
+	if err := os.MkdirAll(opts.ProjectPath, externalDirMode); err != nil {
 		return fmt.Errorf("failed to create project directory: %w", err)
 	}
 
 	manifest := g.Cached.Manifest
 	srcDir := g.Cached.LocalPath
+
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return fmt.Errorf("failed to open template directory: %w", err)
+	}
+	defer srcRoot.Close()
+
+	dstRoot, err := os.OpenRoot(opts.ProjectPath)
+	if err != nil {
+		return fmt.Errorf("failed to open project directory: %w", err)
+	}
+	defer dstRoot.Close()
 
 	// Prepare template data
 	data := TemplateData{
@@ -50,8 +97,9 @@ func (g *ExternalGenerator) Generate(ctx context.Context, opts GenerateOptions) 
 		APIKeyEnv:   getAPIKeyEnv(opts.LLMProvider),
 	}
 
-	// Walk through the template directory
-	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+	// Walk through the template directory. WalkDir does not follow symlinks;
+	// they are reported with a non-regular type and rejected below.
+	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -61,20 +109,27 @@ func (g *ExternalGenerator) Generate(ctx context.Context, opts GenerateOptions) 
 		if err != nil {
 			return err
 		}
+		if relPath == "." {
+			return nil // the template root itself; the project dir already exists
+		}
 
-		if info.IsDir() {
+		if d.IsDir() {
 			// Skip .git and ignored directories
-			if strings.HasPrefix(info.Name(), ".") && info.Name() != "." {
+			if strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
 
 			// Create directory in destination
-			destPath := filepath.Join(opts.ProjectPath, relPath)
-			return os.MkdirAll(destPath, 0750)
+			return mkdirInRoot(dstRoot, relPath)
+		}
+
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("template %q contains %s, which is a symlink or special file; "+
+				"external templates may only contain regular files and directories", g.Cached.Name, relPath)
 		}
 
 		// Skip manifest file
-		if info.Name() == "agk-template.toml" {
+		if d.Name() == "agk-template.toml" {
 			return nil
 		}
 
@@ -90,14 +145,17 @@ func (g *ExternalGenerator) Generate(ctx context.Context, opts GenerateOptions) 
 		// Or stick to .tmpl convention?
 		// Most "cookiecutter" style tools render everything.
 
-		destPath := filepath.Join(opts.ProjectPath, relPath)
 		// Remove .tmpl extension if present
-		destPath = strings.TrimSuffix(destPath, ".tmpl")
+		destRel := strings.TrimSuffix(relPath, ".tmpl")
 
 		// Read file content
-		content, err := os.ReadFile(path)
+		content, executable, err := readRegularInRoot(srcRoot, relPath)
 		if err != nil {
 			return err
+		}
+		mode := externalFileMode
+		if executable {
+			mode = externalExecMode
 		}
 
 		// Attempt to render
@@ -105,18 +163,70 @@ func (g *ExternalGenerator) Generate(ctx context.Context, opts GenerateOptions) 
 		if err != nil {
 			// If render fails (e.g. binary file), just copy original
 			// Ideally check for binary before rendering
-			return os.WriteFile(destPath, content, info.Mode())
+			return writeInRoot(dstRoot, destRel, content, mode)
 		}
 
-		return os.WriteFile(destPath, []byte(rendered), info.Mode())
+		return writeInRoot(dstRoot, destRel, []byte(rendered), mode)
 	})
+}
 
-	return err
+// mkdirInRoot creates dir (relative to root), accepting an existing directory.
+// Parents are always created first because WalkDir visits them first.
+func mkdirInRoot(root *os.Root, dir string) error {
+	err := root.Mkdir(dir, externalDirMode)
+	if err == nil || !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fi, statErr := root.Lstat(dir)
+	if statErr != nil {
+		return statErr
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("cannot create directory %s: a non-directory already exists there", dir)
+	}
+	return nil
+}
+
+// readRegularInRoot reads name (relative to root) and reports whether any
+// execute bit is set. It refuses anything that is not a regular file.
+func readRegularInRoot(root *os.Root, name string) ([]byte, bool, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%s is not a regular file", name)
+	}
+
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
+	return content, fi.Mode().Perm()&0111 != 0, nil
+}
+
+// writeInRoot writes data to name (relative to root), creating or truncating it.
+func writeInRoot(root *os.Root, name string, data []byte, mode os.FileMode) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func renderContent(content string, data TemplateData) (string, error) {
-	// Create template with Sprig functions
-	tmpl, err := template.New("external").Funcs(sprig.TxtFuncMap()).Parse(content)
+	// Create template with Sprig functions (minus host-access functions)
+	tmpl, err := template.New("external").Funcs(templateFuncs()).Parse(content)
 	if err != nil {
 		return "", err
 	}

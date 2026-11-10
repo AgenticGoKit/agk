@@ -113,6 +113,15 @@ func copyDir(src string, dst string) error {
 			return os.MkdirAll(dstPath, info.Mode())
 		}
 
+		// Walk reports symlinks without following them. Copying one would
+		// dereference it and turn whatever it points at (possibly a file
+		// outside the template) into a regular file in the cache, where the
+		// generator could no longer tell it was a link. See GHSA-q9vx-7r85-wr99.
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("template contains %s, which is a symlink or special file; "+
+				"templates may only contain regular files and directories", relPath)
+		}
+
 		// Copy file
 		if err := copyFile(path, dstPath, info.Mode()); err != nil {
 			return fmt.Errorf("failed to copy file %s: %w", path, err)
